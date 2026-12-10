@@ -59,6 +59,9 @@ def create_app():
         result = answer_question(question)
         return jsonify(result)
 
+    from app.web.admin import admin_bp     
+    app.register_blueprint(admin_bp)        
+
     return app
 
 if __name__ == "__main__":

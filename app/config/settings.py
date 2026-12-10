@@ -13,14 +13,20 @@ class Settings:
     POSTGRES_PASSWORD = os.getenv("POSTGRES_PASSWORD", "1187")
 
     OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
-    OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:7b-instruct")
+    OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "gemma4:e4b")
+    OLLAMA_NUM_CTX = int(os.getenv("OLLAMA_NUM_CTX", "8192"))
+    OLLAMA_TEMPERATURE = float(os.getenv("OLLAMA_TEMPERATURE", "0"))
 
     QDRANT_LOCAL_PATH = BASE_DIR / os.getenv("QDRANT_LOCAL_PATH", "data/qdrant_local")
     QDRANT_COLLECTION = os.getenv("QDRANT_COLLECTION", "enterprise_docs")
 
     KUZU_DB_PATH = BASE_DIR / os.getenv("KUZU_DB_PATH", "data/kuzu/docgraph")
     EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "intfloat/multilingual-e5-base")
+    EMBEDDING_PASSAGE_PREFIX = os.getenv("EMBEDDING_PASSAGE_PREFIX", "passage: ")
+    EMBEDDING_QUERY_PREFIX = os.getenv("EMBEDDING_QUERY_PREFIX", "query: ")
 
+    CHUNK_SIZE = int(os.getenv("CHUNK_SIZE", "900"))
+    CHUNK_OVERLAP = int(os.getenv("CHUNK_OVERLAP", "150"))
     @property
     def sqlalchemy_uri(self):
         return (
