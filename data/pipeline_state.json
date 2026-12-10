@@ -1,0 +1,50 @@
+{
+  "status": "success",
+  "started_at": "2026-12-10 15:13:59",
+  "finished_at": "2026-12-10 16:35:23",
+  "current_step": null,
+  "steps": [
+    {
+      "title": "Парсинг документов",
+      "module": "app.ingestion.parse_documents",
+      "status": "success",
+      "returncode": 0,
+      "seconds": 1169.8
+    },
+    {
+      "title": "Извлечение метаданных",
+      "module": "app.extraction.extract_metadata",
+      "status": "success",
+      "returncode": 0,
+      "seconds": 1.1
+    },
+    {
+      "title": "Построение индекса",
+      "module": "app.indexing.build_index",
+      "status": "success",
+      "returncode": 0,
+      "seconds": 170.9
+    },
+    {
+      "title": "Построение графа",
+      "module": "app.graph.build_graph",
+      "status": "success",
+      "returncode": 0,
+      "seconds": 1.2
+    },
+    {
+      "title": "Чек-лист и находки",
+      "module": "app.analysis.checklist",
+      "status": "success",
+      "returncode": 0,
+      "seconds": 2133.2
+    },
+    {
+      "title": "Процессы, RACI, календарь",
+      "module": "app.process.build_process",
+      "status": "success",
+      "returncode": 0,
+      "seconds": 1407.2
+    }
+  ]
+}

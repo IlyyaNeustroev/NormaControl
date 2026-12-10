@@ -6,10 +6,13 @@ import kuzu
 import ollama
 
 from app.config.settings import settings
-from app.db.models import db, Document
+from app.db.models import Document
 
 
 PROCESS_OUTPUT_DIR = Path("data/processed/process")
+
+CHARS_PER_TOKEN = 2.2
+PROMPT_RESERVE_TOKENS = 2000
 
 SYSTEM_PROMPT = """
 Ты — инженер по анализу технической документации.
@@ -39,6 +42,38 @@ SYSTEM_PROMPT = """
   ]
 }
 """
+
+PROCESS_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "process_name": {"type": "string"},
+        "steps": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "step_number": {"type": "string"},
+                    "name": {"type": "string"},
+                    "description": {"type": "string"},
+                    "document_ref": {"type": "string"},
+                },
+                "required": ["step_number", "name", "description", "document_ref"],
+            },
+        },
+    },
+    "required": ["process_name", "steps"],
+}
+
+_llm_client = None
+
+
+def get_llm_client():
+    global _llm_client
+
+    if _llm_client is None:
+        _llm_client = ollama.Client(host=settings.OLLAMA_BASE_URL)
+
+    return _llm_client
 
 
 def clean_json(text: str) -> str:
@@ -71,10 +106,20 @@ def extract_json(text: str):
     return None
 
 
-def build_context(document, max_chars: int = 6000) -> str:
+def max_context_chars() -> int:
+    budget = max(settings.OLLAMA_NUM_CTX - PROMPT_RESERVE_TOKENS, 1000)
+    return int(budget * CHARS_PER_TOKEN)
+
+
+def build_context(document, max_chars: int | None = None) -> str:
+    max_chars = max_chars or max_context_chars()
     text = document.markdown or document.raw_text or ""
 
     if len(text) > max_chars:
+        print(
+            f"Текст усечён до {max_chars} из {len(text)} символов: "
+            f"{document.file_name}"
+        )
         text = text[:max_chars]
 
     return text
@@ -94,22 +139,23 @@ def extract_process(document) -> dict | None:
 Извлеки этапы процесса из этого документа.
 """
 
-    response = ollama.chat(
+    response = get_llm_client().chat(
         model=settings.OLLAMA_MODEL,
         messages=[
             {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": prompt}
+            {"role": "user", "content": prompt},
         ],
+        format=PROCESS_SCHEMA,
         options={
-            "temperature": 0,
-            "num_ctx": 4096
-        }
+            "temperature": settings.OLLAMA_TEMPERATURE,
+            "num_ctx": settings.OLLAMA_NUM_CTX,
+        },
     )
 
     content = response["message"]["content"]
     data = extract_json(content)
 
-    if not data:
+    if not isinstance(data, dict):
         print(f"Не удалось распарсить JSON для: {document.file_name}")
         print(content[:500])
         return None
@@ -129,20 +175,24 @@ def save_process_result(document, data: dict):
     return output_path
 
 
-def build_process_graph(app):
-    db_path = settings.KUZU_DB_PATH
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-
-    database = kuzu.Database(str(db_path))
-    connection = kuzu.Connection(database)
-
+def create_schema(connection):
+    connection.execute("""
+        CREATE NODE TABLE IF NOT EXISTS Document (
+            id INT64,
+            file_name STRING,
+            title STRING,
+            code STRING,
+            status STRING,
+            effective_date STRING,
+            PRIMARY KEY(id)
+        )
+    """)
     connection.execute("""
         CREATE NODE TABLE IF NOT EXISTS Process (
             name STRING,
             PRIMARY KEY(name)
         )
     """)
-
     connection.execute("""
         CREATE NODE TABLE IF NOT EXISTS ProcessStep (
             id STRING,
@@ -153,116 +203,151 @@ def build_process_graph(app):
             PRIMARY KEY(id)
         )
     """)
+    connection.execute("CREATE REL TABLE IF NOT EXISTS HAS_STEP (FROM Process TO ProcessStep)")
+    connection.execute("CREATE REL TABLE IF NOT EXISTS NEXT_STEP (FROM ProcessStep TO ProcessStep)")
+    connection.execute("CREATE REL TABLE IF NOT EXISTS BASED_ON_DOCUMENT (FROM ProcessStep TO Document)")
 
-    connection.execute("""
-        CREATE REL TABLE IF NOT EXISTS HAS_STEP (
-            FROM Process TO ProcessStep
+
+def ensure_document_node(connection, document):
+    connection.execute(
+        """
+        MERGE (d:Document {id: $id})
+        SET d.file_name = $file_name,
+            d.title = $title,
+            d.code = $code,
+            d.status = $status,
+            d.effective_date = $effective_date
+        """,
+        parameters={
+            "id": document.id,
+            "file_name": document.file_name,
+            "title": document.title or "",
+            "code": document.code or "",
+            "status": document.status or "действует",
+            "effective_date": str(document.effective_date or ""),
+        },
+    )
+
+
+def delete_old_steps(connection, document_id):
+    connection.execute(
+        """
+        MATCH (s:ProcessStep)-[:BASED_ON_DOCUMENT]->(d:Document {id: $id})
+        DETACH DELETE s
+        """,
+        parameters={"id": document_id},
+    )
+
+
+def text_value(value) -> str:
+    return "" if value is None else str(value).strip()
+
+
+def save_to_graph(connection, document, process_name, steps):
+    ensure_document_node(connection, document)
+    delete_old_steps(connection, document.id)
+
+    connection.execute(
+        "MERGE (p:Process {name: $process_name})",
+        parameters={"process_name": process_name},
+    )
+
+    previous_step_id = None
+
+    for index, step in enumerate(steps):
+        if not isinstance(step, dict):
+            continue
+
+        step_id = f"{document.id}_{index}"
+
+        connection.execute(
+            """
+            MERGE (s:ProcessStep {id: $step_id})
+            SET s.step_number = $step_number,
+                s.name = $name,
+                s.description = $description,
+                s.document_ref = $document_ref
+            """,
+            parameters={
+                "step_id": step_id,
+                "step_number": text_value(step.get("step_number")),
+                "name": text_value(step.get("name")),
+                "description": text_value(step.get("description")),
+                "document_ref": text_value(step.get("document_ref")),
+            },
         )
-    """)
 
-    connection.execute("""
-        CREATE REL TABLE IF NOT EXISTS NEXT_STEP (
-            FROM ProcessStep TO ProcessStep
+        connection.execute(
+            """
+            MATCH (p:Process {name: $process_name}), (s:ProcessStep {id: $step_id})
+            MERGE (p)-[:HAS_STEP]->(s)
+            """,
+            parameters={"process_name": process_name, "step_id": step_id},
         )
-    """)
 
-    connection.execute("""
-        CREATE REL TABLE IF NOT EXISTS BASED_ON_DOCUMENT (
-            FROM ProcessStep TO Document
+        connection.execute(
+            """
+            MATCH (s:ProcessStep {id: $step_id}), (d:Document {id: $document_id})
+            MERGE (s)-[:BASED_ON_DOCUMENT]->(d)
+            """,
+            parameters={"step_id": step_id, "document_id": document.id},
         )
-    """)
 
-    with app.app_context():
-        documents = Document.query.all()
-
-        for document in documents:
-            print(f"Анализ: {document.file_name}")
-
-            data = extract_process(document)
-
-            if not data:
-                continue
-
-            process_name = data.get("process_name") or document.title or document.file_name
-            steps = data.get("steps") or []
-
-            if not steps:
-                print(f"Этапы не найдены: {document.file_name}")
-                continue
-
-            save_process_result(document, data)
-
+        if previous_step_id:
             connection.execute(
                 """
-                MERGE (p:Process {name: $process_name})
+                MATCH (a:ProcessStep {id: $previous_step_id}), (b:ProcessStep {id: $step_id})
+                MERGE (a)-[:NEXT_STEP]->(b)
                 """,
                 parameters={
-                    "process_name": process_name
-                }
+                    "previous_step_id": previous_step_id,
+                    "step_id": step_id,
+                },
             )
 
-            previous_step_id = None
+        previous_step_id = step_id
 
-            for index, step in enumerate(steps):
-                step_id = f"{document.id}_{index}"
 
-                connection.execute(
-                    """
-                    MERGE (s:ProcessStep {id: $step_id})
-                    SET s.step_number = $step_number,
-                        s.name = $name,
-                        s.description = $description,
-                        s.document_ref = $document_ref
-                    """,
-                    parameters={
-                        "step_id": step_id,
-                        "step_number": str(step.get("step_number") or ""),
-                        "name": step.get("name") or "",
-                        "description": step.get("description") or "",
-                        "document_ref": step.get("document_ref") or ""
-                    }
-                )
+def build_process_graph(app):
+    db_path = settings.KUZU_DB_PATH
+    db_path.parent.mkdir(parents=True, exist_ok=True)
 
-                connection.execute(
-                    """
-                    MATCH (p:Process {name: $process_name}), (s:ProcessStep {id: $step_id})
-                    MERGE (p)-[:HAS_STEP]->(s)
-                    """,
-                    parameters={
-                        "process_name": process_name,
-                        "step_id": step_id
-                    }
-                )
+    database = kuzu.Database(str(db_path))
+    connection = kuzu.Connection(database)
 
-                connection.execute(
-                    """
-                    MATCH (s:ProcessStep {id: $step_id}), (d:Document {id: $document_id})
-                    MERGE (s)-[:BASED_ON_DOCUMENT]->(d)
-                    """,
-                    parameters={
-                        "step_id": step_id,
-                        "document_id": document.id
-                    }
-                )
+    try:
+        create_schema(connection)
 
-                if previous_step_id:
-                    connection.execute(
-                        """
-                        MATCH (a:ProcessStep {id: $previous_step_id}), (b:ProcessStep {id: $step_id})
-                        MERGE (a)-[:NEXT_STEP]->(b)
-                        """,
-                        parameters={
-                            "previous_step_id": previous_step_id,
-                            "step_id": step_id
-                        }
+        with app.app_context():
+            for document in Document.query.all():
+                print(f"Анализ: {document.file_name}")
+
+                try:
+                    data = extract_process(document)
+
+                    if not data:
+                        continue
+
+                    process_name = (
+                        text_value(data.get("process_name"))
+                        or document.title
+                        or document.file_name
                     )
+                    steps = data.get("steps") or []
 
-                previous_step_id = step_id
+                    if not steps:
+                        print(f"Этапы не найдены: {document.file_name}")
+                        continue
 
-            print(f"Обработано этапов: {len(steps)} — {document.file_name}")
+                    save_process_result(document, data)
+                    save_to_graph(connection, document, process_name, steps)
 
-    connection.close()
-    database.close()
+                    print(f"Обработано этапов: {len(steps)} — {document.file_name}")
+                except Exception as exc:
+                    print(f"Ошибка при обработке {document.file_name}: {exc}")
+    finally:
+        connection.close()
+        database.close()
 
     print("Граф процессов построен")
 

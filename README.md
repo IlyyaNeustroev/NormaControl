@@ -4,7 +4,15 @@
 3. python -m app.indexing.build_index 
 3. python -m app.graph.build_graph      
 4. python -m app.analysis.checklist 
+5. python -m app.process.build_process 
+6. flask --app app.web.app run --debug --port 5000
 
+
+7. Очистка данных:  python -m scripts.init_db
+8. Экспорт графа:
+    python -m app.graph.export
+    python -m app.graph.graph_to_png.py
+    
 # Команда: 
 
 - Неустроев Илья (ИМО)  

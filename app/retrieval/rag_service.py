@@ -1,9 +1,9 @@
-import json
-import requests
+import re
 
 import kuzu
-from sentence_transformers import SentenceTransformer
+import requests
 from qdrant_client import QdrantClient
+from sentence_transformers import SentenceTransformer
 
 from app.config.settings import settings
 
@@ -11,14 +11,17 @@ from app.config.settings import settings
 _qdrant_client = None
 _embedder = None
 
+HISTORY_RE = re.compile(
+    r"истори|предыдущ|прежн|ранее|взамен|замен|утрат|отмен|верси",
+    re.IGNORECASE,
+)
+
 
 def get_qdrant():
     global _qdrant_client
 
     if _qdrant_client is None:
-        _qdrant_client = QdrantClient(
-            path=str(settings.QDRANT_LOCAL_PATH)
-        )
+        _qdrant_client = QdrantClient(path=str(settings.QDRANT_LOCAL_PATH))
 
     return _qdrant_client
 
@@ -27,76 +30,122 @@ def get_embedder():
     global _embedder
 
     if _embedder is None:
-        _embedder = SentenceTransformer(
-            settings.EMBEDDING_MODEL
-        )
+        _embedder = SentenceTransformer(settings.EMBEDDING_MODEL)
 
     return _embedder
 
 
-def vector_search(question, limit=5):
-    qdrant = get_qdrant()
-    embedder = get_embedder()
+def vector_search(question, limit=10):
+    vector = get_embedder().encode(
+        f"{settings.EMBEDDING_QUERY_PREFIX}{question}",
+        normalize_embeddings=True,
+    ).tolist()
 
-    vector = embedder.encode(question).tolist()
-
-    response = qdrant.query_points(
+    response = get_qdrant().query_points(
         collection_name=settings.QDRANT_COLLECTION,
         query=vector,
-        limit=limit
+        limit=limit,
     )
 
-    chunks = []
-
-    for item in response.points:
-        chunks.append(
-            {
-                "document_id": item.payload.get("document_id"),
-                "file_name": item.payload.get("file_name"),
-                "chunk_id": item.payload.get("chunk_id"),
-                "score": item.score,
-                "text": item.payload.get("text")
-            }
-        )
-
-    return chunks
+    return [
+        {
+            "document_id": p.payload.get("document_id"),
+            "file_name": p.payload.get("file_name"),
+            "chunk_id": p.payload.get("chunk_id"),
+            "score": p.score,
+            "text": p.payload.get("text") or "",
+        }
+        for p in response.points
+    ]
 
 
 def graph_context(document_ids):
-    database = kuzu.Database(
-        str(settings.KUZU_DB_PATH)
-    )
+    if not document_ids:
+        return {}
 
+    database = kuzu.Database(str(settings.KUZU_DB_PATH), read_only=True)
     graph = kuzu.Connection(database)
-
-    context = []
+    context = {}
 
     try:
-        for document_id in document_ids:
-            result = graph.execute(
+        for doc_id in document_ids:
+            info = graph.execute(
                 """
                 MATCH (d:Document {id: $id})
-                OPTIONAL MATCH (d)-[r:REPLACES]->(old:Document)
-                RETURN d.title, d.status, d.effective_date, collect(old.title)
+                RETURN d.title, d.code, d.status, d.effective_date
                 """,
-                parameters={"id": document_id}
+                parameters={"id": doc_id},
+            )
+            row = next(iter(info), None)
+
+            if not row:
+                continue
+
+            replaces = graph.execute(
+                """
+                MATCH (d:Document {id: $id})-[:REPLACES]->(o:Document)
+                RETURN o.code, o.title
+                """,
+                parameters={"id": doc_id},
+            )
+            replaced_by = graph.execute(
+                """
+                MATCH (n:Document)-[:REPLACES]->(d:Document {id: $id})
+                RETURN n.code, n.title
+                """,
+                parameters={"id": doc_id},
             )
 
-            for row in result:
-                context.append(
-                    {
-                        "document": row[0],
-                        "status": row[1],
-                        "effective_date": row[2],
-                        "replaces": row[3]
-                    }
-                )
-
+            context[doc_id] = {
+                "title": row[0],
+                "code": row[1],
+                "status": row[2],
+                "effective_date": row[3],
+                "replaces": [f"{r[0]} {r[1]}".strip() for r in replaces],
+                "replaced_by": [f"{r[0]} {r[1]}".strip() for r in replaced_by],
+            }
     finally:
         graph.close()
         database.close()
 
     return context
+
+
+def select_chunks(question, chunks, graph, max_chunks=5):
+    if HISTORY_RE.search(question):
+        return chunks[:max_chunks], False
+
+    active = [
+        c for c in chunks
+        if graph.get(c["document_id"], {}).get("status") != "утратил силу"
+    ]
+
+    if active:
+        return active[:max_chunks], len(active) < len(chunks)
+
+    return chunks[:max_chunks], True
+
+
+def format_fragments(chunks):
+    return "\n\n".join(
+        f"[{c['file_name']}, чанк {c['chunk_id']}]\n{c['text']}"
+        for c in chunks
+    )
+
+
+def format_graph(graph):
+    lines = []
+
+    for g in graph.values():
+        lines.append(
+            f"{g['code'] or 'без кода'} {g['title'] or ''}: "
+            f"статус {g['status'] or 'не указан'}, "
+            f"введён {g['effective_date'] or 'дата не указана'}, "
+            f"заменяет: {', '.join(g['replaces']) or '-'}, "
+            f"заменён: {', '.join(g['replaced_by']) or '-'}"
+        )
+
+    return "\n".join(lines) or "Данных графа нет."
 
 
 def answer_question(question):
@@ -106,38 +155,42 @@ def answer_question(question):
         return {
             "answer": "В базе нет релевантных документов.",
             "sources": [],
-            "graph": []
+            "graph": {},
         }
 
-    document_ids = list(
-        {
-            chunk["document_id"]
-            for chunk in chunks
-            if chunk["document_id"] is not None
-        }
-    )
-
+    document_ids = list(dict.fromkeys(
+        c["document_id"] for c in chunks if c["document_id"] is not None
+    ))
     graph = graph_context(document_ids)
 
-    prompt = f"""
-Ты анализируешь корпоративные документы предприятия.
+    chunks_for_prompt, obsolete_filtered = select_chunks(question, chunks, graph)
+
+    note = (
+        "Фрагменты документов, утративших силу, исключены из выборки или "
+        "отмечены в данных графа."
+        if obsolete_filtered else ""
+    )
+
+    prompt = f"""Ты анализируешь корпоративные документы предприятия.
 
 Вопрос:
 {question}
 
 Фрагменты документов:
-{json.dumps(chunks, ensure_ascii=False, indent=2)}
+{format_fragments(chunks_for_prompt)}
 
 Данные графа знаний:
-{json.dumps(graph, ensure_ascii=False, indent=2)}
+{format_graph(graph)}
+
+{note}
 
 Правила:
 1. Отвечай только на основе предоставленных данных.
 2. Не придумывай документы, версии, даты или связи.
 3. Если данных недостаточно, прямо скажи об этом.
 4. Укажи, какие документы использованы.
-5. Если есть признаки устаревшего документа, укажи это.
-6. Если есть связи REPLACES, объясни их.
+5. Если документ утратил силу или заменён другим, прямо скажи об этом.
+6. Если есть связи замены, объясни их.
 
 Ответь на русском.
 """
@@ -149,19 +202,26 @@ def answer_question(question):
             "prompt": prompt,
             "stream": False,
             "options": {
-                "temperature": 0,
-                "num_ctx": 4096
-            }
+                "temperature": settings.OLLAMA_TEMPERATURE,
+                "num_ctx": settings.OLLAMA_NUM_CTX,
+            },
         },
-        timeout=300
+        timeout=300,
     )
-
     response.raise_for_status()
-
     data = response.json()
+
+    prompt_tokens = data.get("prompt_eval_count", 0)
+
+    if prompt_tokens >= settings.OLLAMA_NUM_CTX * 0.9:
+        print(
+            f"Предупреждение: промпт {prompt_tokens} токенов "
+            f"при окне {settings.OLLAMA_NUM_CTX}, возможна обрезка"
+        )
 
     return {
         "answer": data.get("response", ""),
-        "sources": chunks,
-        "graph": graph
+        "sources": chunks_for_prompt,
+        "graph": graph,
+        "prompt_tokens": prompt_tokens,
     }
