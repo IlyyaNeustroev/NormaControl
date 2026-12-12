@@ -1,0 +1,273 @@
+<!doctype html>
+<html lang="ru">
+<head>
+    <meta charset="utf-8">
+    <title>Оценка RAG — Document GraphRAG</title>
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css">
+
+    <style>
+        .table { --bs-table-bg: transparent; }
+        .table-striped > tbody > tr:nth-of-type(odd) > * { --bs-table-accent-bg: rgba(255, 255, 255, 0.45); }
+        .card { background-color: rgba(255, 255, 255, 0.6); backdrop-filter: blur(4px); border: 1px solid rgba(255, 255, 255, 0.5); }
+        .form-control, .form-select { background-color: rgba(255, 255, 255, 0.75); }
+        .metric-card { text-align: center; padding: .5rem; }
+        .metric-card .value { font-size: 1.6rem; font-weight: 600; }
+        .metric-card .label { font-size: .8rem; color: #555; }
+        .answer-pre {
+            white-space: pre-wrap; overflow-wrap: break-word; max-height: 300px; overflow-y: auto;
+            background: rgba(255, 255, 255, 0.6); border: 1px solid rgba(0, 0, 0, 0.15);
+            border-radius: .375rem; padding: .75rem; font-size: .9rem;
+        }
+        tr.run-row { cursor: pointer; }
+        tr.run-row.table-active > * { background-color: rgba(13, 110, 253, .15) !important; }
+        .chunk { border-left: 4px solid #ccc; padding: .25rem .75rem; margin-bottom: .5rem; font-size: .85rem; }
+        .chunk.g2 { border-color: #198754; }
+        .chunk.g1 { border-color: #ffc107; }
+        body {
+            background-image: url('/static/bg4.jpg'); background-size: cover; background-position: center;
+            background-attachment: fixed; background-repeat: no-repeat;
+        }
+    </style>
+</head>
+
+<body>
+<div class="container-fluid px-4 py-4">
+    <img src="{{ url_for('static', filename='logo.png') }}" alt="Логотип" class="mb-3" style="max-height: 80px;">
+    <h1 class="mb-3">Оценка качества RAG</h1>
+
+    <div class="mb-3">
+        <a href="/admin" class="btn btn-outline-secondary">Администрирование</a>
+        <a href="/" class="btn btn-outline-primary">Реестр документов</a>
+    </div>
+
+    <div class="card mb-3"><div class="card-body">
+        <h5>Запуск оценки</h5>
+        <p class="text-muted small mb-2">
+            Эталонный набор: 10 вопросов с разметкой доказательств. Перед запуском для другого размера чанка
+            пересоздайте индекс в отдельной коллекции Qdrant и укажите её ниже, иначе результаты конфигураций смешаются.
+        </p>
+        <div class="row g-2 align-items-end">
+            <div class="col-md-2">
+                <label class="form-label mb-0" for="config">Метка конфигурации</label>
+                <input id="config" class="form-control" list="configs" value="C900">
+                <datalist id="configs"><option value="C450"><option value="C900"><option value="C1200"></datalist>
+            </div>
+            <div class="col-md-3">
+                <label class="form-label mb-0" for="collection">Коллекция Qdrant (необязательно)</label>
+                <input id="collection" class="form-control" placeholder="например, docs_c900">
+            </div>
+            <div class="col-md-1">
+                <label class="form-label mb-0" for="topk">top-k</label>
+                <input id="topk" type="number" min="1" max="20" value="5" class="form-control">
+            </div>
+            <div class="col-md-3">
+                <div class="form-check">
+                    <input id="judge" type="checkbox" class="form-check-input" checked>
+                    <label class="form-check-label" for="judge">LLM-as-a-Judge (оценка ответов)</label>
+                </div>
+            </div>
+            <div class="col-md-3">
+                <button id="run" class="btn btn-primary">Запустить оценку</button>
+            </div>
+        </div>
+        <div class="progress mt-3" style="height: 20px; display: none;" id="progress-wrap">
+            <div id="progress" class="progress-bar" style="width: 0%">0%</div>
+        </div>
+        <div id="message" class="mt-2 text-muted"></div>
+    </div></div>
+
+    <div class="card mb-3"><div class="card-body">
+        <h5>Запуски и сравнение конфигураций</h5>
+        <div class="table-responsive">
+        <table class="table table-sm table-striped mb-0">
+            <thead>
+                <tr>
+                    <th>#</th><th>Конфиг.</th><th>Старт</th><th>Статус</th>
+                    <th title="Recall@5">R@5</th><th title="Precision@5">P@5</th><th title="MRR@5">MRR</th>
+                    <th title="nDCG@5">nDCG</th><th title="HitRate@5">Hit</th><th>FactCov</th>
+                    <th title="correctness">Corr</th><th title="completeness">Compl</th>
+                    <th title="faithfulness">Faith</th><th title="relevance">Rel</th>
+                    <th title="Unsupported claims, среднее на вопрос">Unsup</th><th title="Abstention Accuracy (Q10)">Abst</th>
+                </tr>
+            </thead>
+            <tbody id="runs"></tbody>
+        </table>
+        </div>
+    </div></div>
+
+    <div class="card mb-3" id="detail-card" style="display: none;"><div class="card-body">
+        <h5 id="detail-title"></h5>
+        <div class="row g-2 mb-3" id="metrics"></div>
+        <div class="table-responsive">
+        <table class="table table-sm table-striped">
+            <thead>
+                <tr>
+                    <th>Q</th><th>Вопрос</th><th>Сложн.</th>
+                    <th>R@5</th><th>P@5</th><th>MRR</th><th>nDCG</th><th>Hit</th><th>FactCov</th>
+                    <th>Corr</th><th>Compl</th><th>Faith</th><th>Rel</th><th>Unsup</th><th>Время, с</th>
+                </tr>
+            </thead>
+            <tbody id="questions"></tbody>
+        </table>
+        </div>
+        <div id="details"></div>
+    </div></div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+let selectedRun = null;
+let timer = null;
+
+const fmt = (v, d = 2) => (v === null || v === undefined) ? "—" : Number(v).toFixed(d);
+const STATUS = { running: "выполняется", finished: "завершён", failed: "ошибка", interrupted: "прерван" };
+
+function el(tag, text, cls) {
+    const e = document.createElement(tag);
+    if (text !== undefined && text !== null) e.textContent = text;
+    if (cls) e.className = cls;
+    return e;
+}
+
+function addCells(row, values) {
+    values.forEach(v => row.appendChild(el("td", v)));
+}
+
+async function loadRuns() {
+    const runs = await (await fetch("/admin/eval/api/runs")).json();
+    const tbody = $("runs");
+    tbody.replaceChildren();
+
+    runs.forEach(run => {
+        const s = run.summary || {};
+        const row = el("tr", null, "run-row" + (run.id === selectedRun ? " table-active" : ""));
+        const status = run.status === "running" ? `${STATUS[run.status]} ${run.progress}/${run.total}` : (STATUS[run.status] || run.status);
+        addCells(row, [
+            run.id, run.config_id, run.started_at, status,
+            fmt(s.recall_at_5), fmt(s.precision_at_5), fmt(s.mrr_at_5), fmt(s.ndcg_at_5), fmt(s.hit_at_5), fmt(s.fact_coverage),
+            fmt(s.correctness, 1), fmt(s.completeness, 1), fmt(s.faithfulness, 1), fmt(s.relevance, 1),
+            fmt(s.unsupported_claims_avg, 1), fmt(s.abstention_accuracy, 1),
+        ]);
+        row.onclick = () => { selectedRun = run.id; loadDetail(); loadRuns(); };
+        tbody.appendChild(row);
+    });
+
+    const active = runs.find(r => r.status === "running");
+    $("run").disabled = !!active;
+    $("progress-wrap").style.display = active ? "" : "none";
+
+    if (active) {
+        const pct = active.total ? Math.round(100 * active.progress / active.total) : 0;
+        $("progress").style.width = pct + "%";
+        $("progress").textContent = `${pct}% (${active.progress}/${active.total})`;
+        if (!selectedRun) { selectedRun = active.id; loadDetail(); }
+        if (!timer) timer = setInterval(tick, 4000);
+    } else if (timer) {
+        clearInterval(timer); timer = null;
+        if (selectedRun) loadDetail();
+    }
+}
+
+function tick() {
+    loadRuns();
+    if (selectedRun) loadDetail();
+}
+
+function metricCard(label, value) {
+    const col = el("div", null, "col-6 col-md-2");
+    const card = el("div", null, "card metric-card");
+    card.appendChild(el("div", value, "value"));
+    card.appendChild(el("div", label, "label"));
+    col.appendChild(card);
+    return col;
+}
+
+async function loadDetail() {
+    if (!selectedRun) return;
+    const data = await (await fetch("/admin/eval/api/run/" + selectedRun)).json();
+    if (data.error) return;
+    const run = data.run, s = run.summary || {};
+
+    $("detail-card").style.display = "";
+    $("detail-title").textContent =
+        `Запуск #${run.id}, конфигурация ${run.config_id}` +
+        (run.collection ? `, коллекция ${run.collection}` : "") +
+        `, LLM: ${run.llm_model}` + (run.judge_model ? `, Judge: ${run.judge_model}` : ", без Judge");
+
+    const box = $("metrics");
+    box.replaceChildren();
+    [
+        ["Recall@5", fmt(s.recall_at_5)], ["Precision@5", fmt(s.precision_at_5)], ["MRR@5", fmt(s.mrr_at_5)],
+        ["nDCG@5", fmt(s.ndcg_at_5)], ["HitRate@5", fmt(s.hit_at_5)], ["Fact Coverage", fmt(s.fact_coverage)],
+        ["Correctness (0–4)", fmt(s.correctness, 1)], ["Completeness (0–4)", fmt(s.completeness, 1)],
+        ["Faithfulness (0–4)", fmt(s.faithfulness, 1)], ["Relevance (0–4)", fmt(s.relevance, 1)],
+        ["Unsupported claims (всего)", s.unsupported_claims_total ?? "—"], ["Abstention Accuracy (Q10)", fmt(s.abstention_accuracy, 1)],
+    ].forEach(([l, v]) => box.appendChild(metricCard(l, v)));
+
+    const tbody = $("questions");
+    tbody.replaceChildren();
+    const details = $("details");
+    details.replaceChildren();
+
+    data.results.forEach(r => {
+        const m = r.retrieval || {}, j = r.judge || {};
+        const row = el("tr");
+        addCells(row, [
+            r.question_id, r.title, r.difficulty,
+            fmt(m.recall), fmt(m.precision), fmt(m.mrr), fmt(m.ndcg), fmt(m.hit), fmt(j.fact_coverage),
+            fmt(j.correctness, 0), fmt(j.completeness, 0), fmt(j.faithfulness, 0), fmt(j.relevance, 0),
+            j.unsupported_claims ? j.unsupported_claims.length : "—", r.seconds,
+        ]);
+        if (r.error) row.classList.add("table-danger");
+        tbody.appendChild(row);
+
+        const block = el("details", null, "mb-2");
+        block.appendChild(el("summary", `${r.question_id}. ${r.title}${r.error ? " — ошибка" : ""}`));
+        block.appendChild(el("p", r.question, "mt-2 mb-1 fw-semibold"));
+        if (r.error) block.appendChild(el("div", r.error, "text-danger mb-2"));
+        block.appendChild(el("div", "Ответ модели", "small text-muted"));
+        block.appendChild(el("pre", r.answer || "(пусто)", "answer-pre"));
+
+        if (j.fact_results && j.fact_results.length) {
+            block.appendChild(el("div", "Обязательные факты: " + j.fact_results.map(f => `${f.fact_id}: ${f.status}`).join("; "), "small mb-1"));
+        }
+        if (j.unsupported_claims && j.unsupported_claims.length) {
+            block.appendChild(el("div", "Неподтверждённые утверждения: " + j.unsupported_claims.join(" | "), "small text-danger mb-1"));
+        }
+        if (j.notes) block.appendChild(el("div", "Комментарий Judge: " + j.notes, "small mb-2"));
+
+        block.appendChild(el("div", "Найденные чанки (зелёный — ключевое доказательство, жёлтый — поддерживающий контекст)", "small text-muted"));
+        (r.contexts || []).forEach((c, i) => {
+            const flag = (m.chunk_flags || [])[i] || { grade: 0, evidence: [] };
+            const chunk = el("div", null, "chunk g" + flag.grade);
+            chunk.appendChild(el("div", `#${i + 1} · ${c.source || "источник не указан"}` + (flag.evidence.length ? ` · ${flag.evidence.join(", ")}` : ""), "fw-semibold"));
+            chunk.appendChild(el("div", c.text));
+            block.appendChild(chunk);
+        });
+        details.appendChild(block);
+    });
+}
+
+$("run").onclick = async () => {
+    $("run").disabled = true;
+    const response = await fetch("/admin/eval/run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+            config_id: $("config").value,
+            collection: $("collection").value,
+            top_k: Number($("topk").value),
+            use_judge: $("judge").checked,
+        }),
+    });
+    const data = await response.json();
+    $("message").textContent = response.ok ? "Оценка запущена" : (data.error || "Ошибка запуска");
+    if (response.ok) selectedRun = data.run_id;
+    await loadRuns();
+    if (selectedRun) loadDetail();
+};
+
+loadRuns();
+</script>
+</body>
+</html>

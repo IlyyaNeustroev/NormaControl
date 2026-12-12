@@ -35,14 +35,14 @@ def get_embedder():
     return _embedder
 
 
-def vector_search(question, limit=10):
+def vector_search(question, limit=10, collection=None):
     vector = get_embedder().encode(
         f"{settings.EMBEDDING_QUERY_PREFIX}{question}",
         normalize_embeddings=True,
     ).tolist()
 
     response = get_qdrant().query_points(
-        collection_name=settings.QDRANT_COLLECTION,
+        collection_name=collection or settings.QDRANT_COLLECTION,
         query=vector,
         limit=limit,
     )
@@ -148,8 +148,8 @@ def format_graph(graph):
     return "\n".join(lines) or "Данных графа нет."
 
 
-def answer_question(question):
-    chunks = vector_search(question)
+def answer_question(question, top_k=5, collection=None):
+    chunks = vector_search(question, limit=max(10, top_k * 2), collection=collection)
 
     if not chunks:
         return {
@@ -163,7 +163,7 @@ def answer_question(question):
     ))
     graph = graph_context(document_ids)
 
-    chunks_for_prompt, obsolete_filtered = select_chunks(question, chunks, graph)
+    chunks_for_prompt, obsolete_filtered = select_chunks(question, chunks, graph, max_chunks=top_k)
 
     note = (
         "Фрагменты документов, утративших силу, исключены из выборки или "

@@ -62,8 +62,11 @@ def create_app():
     from app.web.admin import admin_bp     
     app.register_blueprint(admin_bp)        
 
+    from app.web.admin_eval import eval_bp
+    app.register_blueprint(eval_bp)
+
     return app
 
 if __name__ == "__main__":
     app = create_app()
-    app.run(debug=True, port=5000)
+    app.run(debug=True, port=5000) 
